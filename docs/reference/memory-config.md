@@ -547,7 +547,7 @@ again to avoid reusing vectors from the previous model.
 
     **Endpoint:** keys that start with `al-` (issued through MongoDB Atlas) use `https://ai.mongodb.com/v1`; every other key uses `https://api.voyageai.com/v1`. A base URL set in `memory.search.remote.baseUrl` or `models.providers.voyage.baseUrl` always wins.
 
-    Every request carries `X-Voyage-Model` (the configured model) and `X-Voyage-Wrapper: openclaw/<version>` so Voyage can attribute traffic to this integration. OpenClaw keeps its own `User-Agent`.
+    Every request carries `X-Voyage-Model` (the configured model) and `X-Voyage-Wrapper: openclaw/<version>` so Voyage can attribute traffic to this integration. OpenClaw does not send a `voyageai-*` `User-Agent`, which is reserved for the official SDKs.
 
   </Accordion>
   <Accordion title="Local (managed llama.cpp server)">

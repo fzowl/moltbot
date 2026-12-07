@@ -20,7 +20,7 @@ const DEFAULT_VOYAGE_BASE_URL = "https://api.voyageai.com/v1";
 const MONGODB_VOYAGE_BASE_URL = "https://ai.mongodb.com/v1";
 const MONGODB_API_KEY_PREFIX = "al-";
 // Voyage identifies integrations by `name/version` in X-Voyage-Wrapper and wants the request's
-// model in X-Voyage-Model. This is a REST adapter, so it keeps its own User-Agent.
+// model in X-Voyage-Model. This is a REST adapter, so it never sends the SDKs' `voyageai-*` User-Agent.
 const VOYAGE_METADATA_HEADERS = ["x-voyage-model", "x-voyage-wrapper"];
 const UNUSABLE_PACKAGE_VERSION = "0.0.0";
 
