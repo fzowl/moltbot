@@ -1,3 +1,4 @@
+import { OPENCLAW_VERSION } from "openclaw/plugin-sdk/agent-harness-registration";
 import {
   mapBatchEmbeddingsByIndex,
   sanitizeEmbeddingCacheHeaders,
@@ -18,6 +19,19 @@ const DEFAULT_VOYAGE_BASE_URL = "https://api.voyageai.com/v1";
 // Mirrors get_default_base_url() in the official voyageai-python client.
 const MONGODB_VOYAGE_BASE_URL = "https://ai.mongodb.com/v1";
 const MONGODB_API_KEY_PREFIX = "al-";
+// Voyage identifies integrations by `name/version` in X-Voyage-Wrapper and wants the request's
+// model in X-Voyage-Model. This is a REST adapter, so it keeps its own User-Agent.
+const VOYAGE_METADATA_HEADERS = ["x-voyage-model", "x-voyage-wrapper"];
+const UNUSABLE_PACKAGE_VERSION = "0.0.0";
+
+function resolveWrapperVersion(): string {
+  const envVersion = process.env.OPENCLAW_VERSION?.trim();
+  if (envVersion) {
+    return envVersion;
+  }
+  return OPENCLAW_VERSION !== UNUSABLE_PACKAGE_VERSION ? OPENCLAW_VERSION : "unknown";
+}
+
 // Context window per input, from https://docs.voyageai.com/docs/embeddings.
 const VOYAGE_MAX_INPUT_TOKENS: Record<string, number> = {
   "voyage-4-large": 32000,
@@ -81,6 +95,14 @@ export const voyageMemoryEmbeddingProviderAdapter: MemoryEmbeddingProviderAdapte
         allowPrivateNetwork: providerConfig?.request?.allowPrivateNetwork,
       });
     }
+    // The client is fixed to one model, so one header value matches every request body's model.
+    for (const name of Object.keys(client.headers)) {
+      if (VOYAGE_METADATA_HEADERS.includes(name.toLowerCase())) {
+        delete client.headers[name];
+      }
+    }
+    client.headers["X-Voyage-Model"] = client.model;
+    client.headers["X-Voyage-Wrapper"] = `openclaw/${resolveWrapperVersion()}`;
     const provider = createRemoteEmbeddingProvider({
       id: "voyage",
       client,
@@ -101,7 +123,10 @@ export const voyageMemoryEmbeddingProviderAdapter: MemoryEmbeddingProviderAdapte
           baseUrl: client.baseUrl,
           model: client.model,
           ...(outputDimension !== undefined ? { outputDimension } : {}),
-          headers: sanitizeEmbeddingCacheHeaders(client.headers, ["authorization"]),
+          headers: sanitizeEmbeddingCacheHeaders(client.headers, [
+            "authorization",
+            ...VOYAGE_METADATA_HEADERS,
+          ]),
         },
         batchEmbed: async (batch) => {
           const byCustomId = await runVoyageEmbeddingBatches({

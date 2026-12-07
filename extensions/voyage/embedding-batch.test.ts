@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, type IncomingHttpHeaders } from "node:http";
 import { text } from "node:stream/consumers";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { requestUrl } from "openclaw/plugin-sdk/test-env";
@@ -54,6 +54,7 @@ function runBatch(overrides: Partial<VoyageBatchOptions> = {}) {
 
 async function serve(replies: Record<string, unknown>) {
   const received: [path: string, body: unknown][] = [];
+  const headers: IncomingHttpHeaders[] = [];
   const server = createServer((request, response) => {
     void text(request)
       .then((body) => {
@@ -63,6 +64,7 @@ async function serve(replies: Record<string, unknown>) {
         const path = url.pathname.replace(/^\/tenant\/v1\//, "");
         const json = request.headers["content-type"]?.includes("application/json");
         received.push([path, json && body ? JSON.parse(body) : undefined]);
+        headers.push(request.headers);
         const result = replies[path];
         assert(result, `unexpected embedding endpoint: ${url.pathname}`);
         response.setHeader("content-type", "application/json");
@@ -72,7 +74,7 @@ async function serve(replies: Record<string, unknown>) {
   });
   onTestFinished(() => server[Symbol.asyncDispose]());
   const port = await listenOnLoopback(server);
-  return { baseUrl: `http://127.0.0.1:${port}/tenant/v1/?${tenantQuery}#local`, received };
+  return { baseUrl: `http://127.0.0.1:${port}/tenant/v1/?${tenantQuery}#local`, received, headers };
 }
 
 const tenantQuery = "api-version=2024-10-21&tenant=beta";
@@ -210,6 +212,44 @@ it.each([
     expect(runtime?.cacheKeyData).toMatchObject({ baseUrl: expected });
   },
 );
+
+it("sends Voyage metadata headers on embedding and batch requests without a voyageai User-Agent", async () => {
+  const { baseUrl, received, headers } = await serve({
+    embeddings: { data: [{ index: 0, embedding: [7, 11] }] },
+    ...batchResponses,
+    "files/output-0/content": {
+      custom_id: "0",
+      response: { status_code: 200, body: { data: [{ embedding: [1, 2] }] } },
+    },
+  });
+  const { provider, runtime } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage/voyage-4-lite",
+    fallback: "none",
+    // A caller-supplied value must not override the header that mirrors the body's model.
+    remote: { baseUrl, apiKey: "voyage-loopback-key", headers: { "x-voyage-model": "other" } },
+  });
+  assert(provider && runtime?.batchEmbed, "expected Voyage provider with batch support");
+  await provider.embed("hello");
+  await runtime.batchEmbed({
+    chunks: [{ text: "hello" }],
+    agentId: "main",
+    wait: true,
+    pollIntervalMs: 1,
+    timeoutMs: 60_000,
+    concurrency: 1,
+  } as never);
+
+  assert(received[0], "expected embeddings request");
+  expect(received[0][1]).toMatchObject({ model: "voyage-4-lite" });
+  expect(received.length).toBeGreaterThan(1);
+  for (const sent of headers) {
+    expect(sent["x-voyage-model"]).toBe("voyage-4-lite");
+    expect(sent["x-voyage-wrapper"]).toMatch(/^openclaw\/\S+$/u);
+    expect(String(sent["user-agent"] ?? "")).not.toMatch(/^voyageai/u);
+  }
+});
 
 it.each(["output", "error"] as const)("preserves real batch %s requests", async (kind) => {
   const { baseUrl, received } = await serve({
