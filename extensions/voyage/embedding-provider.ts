@@ -109,6 +109,7 @@ async function toProviderError(
   if (signal?.aborted) {
     return signal.reason ?? error;
   }
+  // SAFETY: the SDK throws VoyageAIError (statusCode/body/rawResponse); the fields are probed below.
   const failure = error as {
     statusCode?: unknown;
     body?: unknown;

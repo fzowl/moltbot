@@ -252,7 +252,7 @@ it("sends the SDK identity and Voyage metadata headers, keeping caller headers",
     expect(sent["x-voyage-wrapper"]).toMatch(/^openclaw\/\S+$/u);
     expect(sent["x-tenant"]).toBe("beta");
     // Embeddings go through the SDK; the Batch API has no SDK support and uses plain REST.
-    const userAgent = String(sent["user-agent"] ?? "");
+    const userAgent = sent["user-agent"] ?? "";
     if (index === 0) {
       expect(userAgent).toMatch(/^voyageai-typescript\/\d/u);
     } else {
@@ -276,7 +276,9 @@ it("lets the SDK choose the Atlas host for al- keys on the wire", async () => {
   assert(provider, "expected Voyage provider");
   const onUsage = vi.fn();
   await expect(provider.embed("hello", { onUsage })).resolves.toEqual([7, 11]);
-  expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://ai.mongodb.com/v1/embeddings");
+  const [requested] = fetchMock.mock.calls[0] ?? [];
+  assert(requested, "expected a fetch call");
+  expect(requestUrl(requested)).toBe("https://ai.mongodb.com/v1/embeddings");
   expect(onUsage).toHaveBeenCalledWith({ promptTokens: 3, totalTokens: 3 });
 });
 
