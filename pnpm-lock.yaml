@@ -2697,6 +2697,10 @@ importers:
         version: link:../../packages/plugin-sdk
 
   extensions/voyage:
+    dependencies:
+      voyageai:
+        specifier: 0.6.1
+        version: 0.6.1(onnxruntime-node@1.31.1)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -10912,6 +10916,21 @@ packages:
       happy-dom:
         optional: true
       jsdom:
+        optional: true
+
+  voyageai@0.6.1:
+    resolution: {integrity: sha512-e/rzDXMUnlhE916Mlj92VEqnLAmh9uH38+/YQ8vMfobA2lDywH+5nQ8f0Xa2VyxhJa4GHM54vLuSKGOVHAeuyA==}
+    engines: {node: '>=18.0.0'}
+    peerDependencies:
+      '@huggingface/transformers': ^3.8.0 || ^4.0.0
+      node-llama-cpp: ^3.22.3
+      onnxruntime-node: '>=1.17.0'
+    peerDependenciesMeta:
+      '@huggingface/transformers':
+        optional: true
+      node-llama-cpp:
+        optional: true
+      onnxruntime-node:
         optional: true
 
   vscode-jsonrpc@8.2.1:
@@ -19179,6 +19198,14 @@ snapshots:
       jsdom: 30.1.3(@noble/hashes@2.4.0)
     transitivePeerDependencies:
       - msw
+
+  voyageai@0.6.1(onnxruntime-node@1.31.1):
+    dependencies:
+      node-fetch: 2.7.0
+    optionalDependencies:
+      onnxruntime-node: 1.31.1
+    transitivePeerDependencies:
+      - encoding
 
   vscode-jsonrpc@8.2.1: {}
 

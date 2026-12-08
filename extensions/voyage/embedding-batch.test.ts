@@ -213,7 +213,7 @@ it.each([
   },
 );
 
-it("sends Voyage metadata headers on embedding and batch requests without a voyageai User-Agent", async () => {
+it("sends the SDK identity and Voyage metadata headers, keeping caller headers", async () => {
   const { baseUrl, received, headers } = await serve({
     embeddings: { data: [{ index: 0, embedding: [7, 11] }] },
     ...batchResponses,
@@ -227,8 +227,12 @@ it("sends Voyage metadata headers on embedding and batch requests without a voya
     provider: "voyage",
     model: "voyage/voyage-4-lite",
     fallback: "none",
-    // A caller-supplied value must not override the header that mirrors the body's model.
-    remote: { baseUrl, apiKey: "voyage-loopback-key", headers: { "x-voyage-model": "other" } },
+    // The SDK owns the model header; a caller value must not override it.
+    remote: {
+      baseUrl,
+      apiKey: "voyage-loopback-key",
+      headers: { "x-voyage-model": "other", "x-tenant": "beta" },
+    },
   });
   assert(provider && runtime?.batchEmbed, "expected Voyage provider with batch support");
   await provider.embed("hello");
@@ -241,14 +245,77 @@ it("sends Voyage metadata headers on embedding and batch requests without a voya
     concurrency: 1,
   } as never);
 
-  assert(received[0], "expected embeddings request");
-  expect(received[0][1]).toMatchObject({ model: "voyage-4-lite" });
+  expect(received[0]?.[1]).toMatchObject({ model: "voyage-4-lite" });
   expect(received.length).toBeGreaterThan(1);
-  for (const sent of headers) {
+  for (const [index, sent] of headers.entries()) {
     expect(sent["x-voyage-model"]).toBe("voyage-4-lite");
     expect(sent["x-voyage-wrapper"]).toMatch(/^openclaw\/\S+$/u);
-    expect(String(sent["user-agent"] ?? "")).not.toMatch(/^voyageai/u);
+    expect(sent["x-tenant"]).toBe("beta");
+    // Embeddings go through the SDK; the Batch API has no SDK support and uses plain REST.
+    const userAgent = String(sent["user-agent"] ?? "");
+    if (index === 0) {
+      expect(userAgent).toMatch(/^voyageai-typescript\/\d/u);
+    } else {
+      expect(userAgent).not.toMatch(/^voyageai/u);
+    }
   }
+});
+
+it("lets the SDK choose the Atlas host for al- keys on the wire", async () => {
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL) =>
+    Response.json({ data: [{ index: 0, embedding: [7, 11] }], usage: { total_tokens: 3 } }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage-4-large",
+    fallback: "none",
+    remote: { apiKey: "al-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  const onUsage = vi.fn();
+  await expect(provider.embed("hello", { onUsage })).resolves.toEqual([7, 11]);
+  expect(String(fetchMock.mock.calls[0]?.[0])).toBe("https://ai.mongodb.com/v1/embeddings");
+  expect(onUsage).toHaveBeenCalledWith({ promptTokens: 3, totalTokens: 3 });
+});
+
+it("reports Voyage API errors with status and detail", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json(
+        { detail: "Model nope is not supported." },
+        { status: 400, headers: { "x-request-id": "req-1" } },
+      ),
+    ),
+  );
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "nope",
+    fallback: "none",
+    remote: { apiKey: "pa-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  await expect(provider.embed("hello")).rejects.toMatchObject({
+    status: 400,
+    message: expect.stringContaining(
+      "voyage embeddings failed (model: nope, batch size: 1) (400): Model nope is not supported.",
+    ),
+  });
+});
+
+it("refuses local Voyage models", async () => {
+  await expect(
+    voyageMemoryEmbeddingProviderAdapter.create({
+      config: {},
+      provider: "voyage",
+      model: "voyage-4-nano",
+      fallback: "none",
+      remote: { apiKey: "pa-fixture-key" },
+    }),
+  ).rejects.toThrow("voyage-4-nano is a local model and is not served by the Voyage API");
 });
 
 it.each(["output", "error"] as const)("preserves real batch %s requests", async (kind) => {

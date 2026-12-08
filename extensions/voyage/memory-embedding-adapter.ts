@@ -4,32 +4,35 @@ import {
   sanitizeEmbeddingCacheHeaders,
 } from "openclaw/plugin-sdk/embedding-provider-adapter";
 import {
-  createRemoteEmbeddingProvider,
   normalizeEmbeddingModelWithPrefixes,
   resolveEmbeddingProviderSsrFPolicy,
   resolveRemoteEmbeddingClient,
   type MemoryEmbeddingProviderAdapter,
   type MemoryEmbeddingProviderCreateOptions,
+  type RemoteEmbeddingClient,
 } from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
 import { runVoyageEmbeddingBatches } from "./embedding-batch.js";
+import { createGuardedVoyageFetch, createVoyageEmbeddingProvider } from "./embedding-provider.js";
 
 const DEFAULT_VOYAGE_EMBEDDING_MODEL = "voyage-4-large";
 const DEFAULT_VOYAGE_BASE_URL = "https://api.voyageai.com/v1";
-// Keys issued through MongoDB Atlas start with "al-" and are served from a different host.
-// Mirrors get_default_base_url() in the official voyageai-python client.
-const MONGODB_VOYAGE_BASE_URL = "https://ai.mongodb.com/v1";
-const MONGODB_API_KEY_PREFIX = "al-";
-// Voyage identifies integrations by `name/version` in X-Voyage-Wrapper and wants the request's
-// model in X-Voyage-Model. This is a REST adapter, so it never sends the SDKs' `voyageai-*` User-Agent.
-const VOYAGE_METADATA_HEADERS = ["x-voyage-model", "x-voyage-wrapper"];
+const VOYAGE_METADATA_HEADERS = new Set(["x-voyage-model", "x-voyage-wrapper"]);
 const UNUSABLE_PACKAGE_VERSION = "0.0.0";
+// Voyage rejects `|` and `/` (its X-Voyage-Wrapper delimiters) and non-ASCII in wrapper fields.
+const INVALID_WRAPPER_CHARS = /[^\x20-\x7e]|[|/]/gu;
 
 function resolveWrapperVersion(): string {
   const envVersion = process.env.OPENCLAW_VERSION?.trim();
-  if (envVersion) {
-    return envVersion;
-  }
-  return OPENCLAW_VERSION !== UNUSABLE_PACKAGE_VERSION ? OPENCLAW_VERSION : "unknown";
+  const version =
+    envVersion || (OPENCLAW_VERSION !== UNUSABLE_PACKAGE_VERSION ? OPENCLAW_VERSION : "unknown");
+  return version.replace(INVALID_WRAPPER_CHARS, "_");
+}
+
+function readBearerToken(headers: Record<string, string>): string | undefined {
+  const authorization = Object.entries(headers).find(
+    ([name]) => name.toLowerCase() === "authorization",
+  )?.[1];
+  return /^Bearer\s+(\S+)$/iu.exec(authorization?.trim() ?? "")?.[1];
 }
 
 // Context window per input, from https://docs.voyageai.com/docs/embeddings.
@@ -75,45 +78,66 @@ export const voyageMemoryEmbeddingProviderAdapter: MemoryEmbeddingProviderAdapte
           prefixes: ["voyage/"],
         }),
     });
-    // The key picks the default host; an explicit base URL always wins, as in the official client.
+    // The SDK picks the default host from the key (`al-` keys go to ai.mongodb.com); an explicit
+    // base URL always wins. The host is resolved here so the SSRF policy and the batch REST calls
+    // below use the same destination as the SDK.
+    const sdkModule = await import("voyageai");
+    if (sdkModule.isLocalModel(client.model)) {
+      throw new Error(
+        `voyage embeddings: ${client.model} is a local model and is not served by the Voyage API.`,
+      );
+    }
     const providerConfig = options.config.models?.providers?.voyage;
     const hasExplicitBaseUrl = Boolean(
       options.remote?.baseUrl?.trim() || providerConfig?.baseUrl?.trim(),
     );
-    const authorization = Object.entries(client.headers).find(
-      ([name]) => name.toLowerCase() === "authorization",
-    )?.[1];
-    if (
-      !hasExplicitBaseUrl &&
-      authorization?.replace(/^Bearer\s+/iu, "").startsWith(MONGODB_API_KEY_PREFIX)
-    ) {
-      client.baseUrl = MONGODB_VOYAGE_BASE_URL;
-      client.ssrfPolicy = resolveEmbeddingProviderSsrFPolicy({
-        provider: "voyage",
-        api: providerConfig?.api ?? "openai-completions",
-        baseUrl: MONGODB_VOYAGE_BASE_URL,
-        allowPrivateNetwork: providerConfig?.request?.allowPrivateNetwork,
-      });
-    }
-    // The client is fixed to one model, so one header value matches every request body's model.
-    for (const name of Object.keys(client.headers)) {
-      if (VOYAGE_METADATA_HEADERS.includes(name.toLowerCase())) {
-        delete client.headers[name];
+    const apiKey = readBearerToken(client.headers);
+    if (!hasExplicitBaseUrl && apiKey) {
+      const baseUrl = sdkModule.getDefaultBaseUrl(apiKey);
+      if (baseUrl !== client.baseUrl) {
+        client.baseUrl = baseUrl;
+        client.ssrfPolicy = resolveEmbeddingProviderSsrFPolicy({
+          provider: "voyage",
+          api: providerConfig?.api ?? "openai-completions",
+          baseUrl,
+          allowPrivateNetwork: providerConfig?.request?.allowPrivateNetwork,
+        });
       }
     }
-    client.headers["X-Voyage-Model"] = client.model;
-    client.headers["X-Voyage-Wrapper"] = `openclaw/${resolveWrapperVersion()}`;
-    const provider = createRemoteEmbeddingProvider({
-      id: "voyage",
-      client,
-      errorPrefix: "voyage embeddings failed",
-      maxInputsPerRequest: VOYAGE_MAX_INPUTS_PER_REQUEST,
-      buildRequestFields: (kind) => ({
-        input_type: kind,
-        ...(outputDimension !== undefined ? { output_dimension: outputDimension } : {}),
-      }),
+    const wrapperVersion = resolveWrapperVersion();
+    const sdk = new sdkModule.VoyageAIClient({
+      // Authorization stays exactly as OpenClaw resolved it (it overrides the SDK's own);
+      // the key only has to exist for the SDK's auth provider.
+      apiKey: apiKey ?? "unused",
+      baseUrl: client.baseUrl,
+      headers: Object.fromEntries(
+        Object.entries(client.headers).filter(([name]) => name.toLowerCase() !== "content-type"),
+      ),
+      fetch: createGuardedVoyageFetch(client),
+      maxRetries: 0,
     });
-    provider.maxInputTokens = VOYAGE_MAX_INPUT_TOKENS[client.model];
+    sdk.appendClientMetadata({ name: "openclaw", version: wrapperVersion });
+    // The SDK has no Batch API (files and batches), so those REST calls keep the client headers
+    // and add the two Voyage metadata headers the SDK adds to its own requests.
+    const batchClient: RemoteEmbeddingClient = {
+      ...client,
+      headers: {
+        ...Object.fromEntries(
+          Object.entries(client.headers).filter(
+            ([name]) => !VOYAGE_METADATA_HEADERS.has(name.toLowerCase()),
+          ),
+        ),
+        "X-Voyage-Model": client.model,
+        "X-Voyage-Wrapper": `openclaw/${wrapperVersion}`,
+      },
+    };
+    const provider = createVoyageEmbeddingProvider({
+      sdk,
+      model: client.model,
+      outputDimension,
+      maxInputTokens: VOYAGE_MAX_INPUT_TOKENS[client.model],
+      maxInputsPerRequest: VOYAGE_MAX_INPUTS_PER_REQUEST,
+    });
     return {
       provider,
       runtime: {
@@ -123,15 +147,12 @@ export const voyageMemoryEmbeddingProviderAdapter: MemoryEmbeddingProviderAdapte
           baseUrl: client.baseUrl,
           model: client.model,
           ...(outputDimension !== undefined ? { outputDimension } : {}),
-          headers: sanitizeEmbeddingCacheHeaders(client.headers, [
-            "authorization",
-            ...VOYAGE_METADATA_HEADERS,
-          ]),
+          headers: sanitizeEmbeddingCacheHeaders(client.headers, ["authorization"]),
         },
         batchEmbed: async (batch) => {
           const byCustomId = await runVoyageEmbeddingBatches({
             ...batch,
-            client,
+            client: batchClient,
             outputDimension,
             requests: batch.chunks.map((chunk, index) => ({
               custom_id: String(index),
