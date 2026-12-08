@@ -306,6 +306,27 @@ it("reports Voyage API errors with status and detail", async () => {
   });
 });
 
+it("keeps the status of an oversized JSON error body", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json(
+        { detail: "x".repeat(32 * 1024) },
+        { status: 429, headers: { "retry-after": "2" } },
+      ),
+    ),
+  );
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage-4-large",
+    fallback: "none",
+    remote: { apiKey: "pa-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  await expect(provider.embed("hello")).rejects.toMatchObject({ status: 429 });
+});
+
 it("keeps the transport error cause in the message the retry policy reads", async () => {
   vi.stubGlobal(
     "fetch",

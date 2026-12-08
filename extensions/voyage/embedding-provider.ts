@@ -33,20 +33,26 @@ export function createGuardedVoyageFetch(client: RemoteEmbeddingClient): typeof 
         fetchImpl: client.fetchImpl,
         resolveRequestHeaders: client.resolveRequestHeaders,
         onResponse: async (res) => {
-          // Error bodies only feed the message, so they get the small provider-error cap.
-          const body = res.ok
-            ? new Uint8Array(
-                await readResponseWithLimit(res, RESPONSE_MAX_BYTES, {
-                  onOverflow: ({ maxBytes }) =>
-                    new Error(`voyage embeddings response exceeds ${maxBytes} bytes`),
-                }),
-              )
-            : (await readResponseTextPrefix(res, ERROR_BODY_MAX_BYTES)).text;
-          return new Response(body, {
-            status: res.status,
-            statusText: res.statusText,
-            headers: res.headers,
-          });
+          if (res.ok) {
+            const bytes = await readResponseWithLimit(res, RESPONSE_MAX_BYTES, {
+              onOverflow: ({ maxBytes }) =>
+                new Error(`voyage embeddings response exceeds ${maxBytes} bytes`),
+            });
+            return new Response(new Uint8Array(bytes), {
+              status: res.status,
+              statusText: res.statusText,
+              headers: res.headers,
+            });
+          }
+          // Error bodies only feed the message, so they get the small provider-error cap. A cut
+          // JSON body is relabeled as text: the SDK would otherwise fail to parse it and drop the
+          // status the retry policy needs.
+          const { text, truncated } = await readResponseTextPrefix(res, ERROR_BODY_MAX_BYTES);
+          const headers = new Headers(res.headers);
+          if (truncated) {
+            headers.set("content-type", "text/plain");
+          }
+          return new Response(text, { status: res.status, statusText: res.statusText, headers });
         },
       });
     } catch (error) {
