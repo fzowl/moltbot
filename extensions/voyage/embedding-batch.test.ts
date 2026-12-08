@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, type IncomingHttpHeaders } from "node:http";
 import { text } from "node:stream/consumers";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { requestUrl } from "openclaw/plugin-sdk/test-env";
@@ -54,6 +54,7 @@ function runBatch(overrides: Partial<VoyageBatchOptions> = {}) {
 
 async function serve(replies: Record<string, unknown>) {
   const received: [path: string, body: unknown][] = [];
+  const headers: IncomingHttpHeaders[] = [];
   const server = createServer((request, response) => {
     void text(request)
       .then((body) => {
@@ -63,6 +64,7 @@ async function serve(replies: Record<string, unknown>) {
         const path = url.pathname.replace(/^\/tenant\/v1\//, "");
         const json = request.headers["content-type"]?.includes("application/json");
         received.push([path, json && body ? JSON.parse(body) : undefined]);
+        headers.push(request.headers);
         const result = replies[path];
         assert(result, `unexpected embedding endpoint: ${url.pathname}`);
         response.setHeader("content-type", "application/json");
@@ -72,7 +74,7 @@ async function serve(replies: Record<string, unknown>) {
   });
   onTestFinished(() => server[Symbol.asyncDispose]());
   const port = await listenOnLoopback(server);
-  return { baseUrl: `http://127.0.0.1:${port}/tenant/v1/?${tenantQuery}#local`, received };
+  return { baseUrl: `http://127.0.0.1:${port}/tenant/v1/?${tenantQuery}#local`, received, headers };
 }
 
 const tenantQuery = "api-version=2024-10-21&tenant=beta";
@@ -137,6 +139,228 @@ it("preserves real default requests, grouping, and configured query parameters",
   expect(received).toEqual([
     ["embeddings", { model: "voyage-3", input: ["first", "second"], input_type: "document" }],
   ]);
+});
+
+it("sends the requested output dimension and documented limits for the default model", async () => {
+  const { baseUrl, received } = await serve({
+    embeddings: { data: [{ index: 0, embedding: [7, 11] }] },
+  });
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage-4-large",
+    fallback: "none",
+    dimensions: 512,
+    remote: { baseUrl, apiKey: "voyage-loopback-key" },
+  });
+  assert(provider, "expected configured Voyage embedding provider");
+  expect(provider.maxInputTokens).toBe(32000);
+  expect(provider.maxInputsPerRequest).toBe(1000);
+  await provider.embed("question", { inputType: "query" });
+  expect(received).toEqual([
+    [
+      "embeddings",
+      { model: "voyage-4-large", input: ["question"], input_type: "query", output_dimension: 512 },
+    ],
+  ]);
+});
+
+it("sends the requested output dimension in the batch request parameters", async () => {
+  const { baseUrl, received } = await serve(batchResponses);
+  await runBatch({
+    outputDimension: 256,
+    client: {
+      baseUrl,
+      headers: { Authorization: authorization },
+      model: "voyage-4-large",
+      ssrfPolicy: { allowedHostnames: ["127.0.0.1"] },
+    },
+  });
+  assert(received[1], "expected batch submission request");
+  expect(received[1][1]).toMatchObject({
+    request_params: { model: "voyage-4-large", input_type: "document", output_dimension: 256 },
+  });
+});
+
+it.each([
+  ["an Atlas key", "al-fixture-key", {}, undefined, "https://ai.mongodb.com/v1"],
+  ["a standard key", "pa-fixture-key", {}, undefined, "https://api.voyageai.com/v1"],
+  [
+    "an Atlas key with an explicit remote base URL",
+    "al-fixture-key",
+    {},
+    "https://voyage.example/remote/v1",
+    "https://voyage.example/remote/v1",
+  ],
+  [
+    "an Atlas key with an explicit provider base URL",
+    "al-fixture-key",
+    { models: { providers: { voyage: { baseUrl: "https://voyage.example/provider/v1" } } } },
+    undefined,
+    "https://voyage.example/provider/v1",
+  ],
+] as const)(
+  "selects the default host from the key for %s",
+  async (_name, apiKey, config, baseUrl, expected) => {
+    const { runtime } = await voyageMemoryEmbeddingProviderAdapter.create({
+      config: config as never,
+      provider: "voyage",
+      model: "voyage-4-large",
+      fallback: "none",
+      remote: { apiKey, ...(baseUrl ? { baseUrl } : {}) },
+    });
+    expect(runtime?.cacheKeyData).toMatchObject({ baseUrl: expected });
+  },
+);
+
+it("sends the SDK identity and Voyage metadata headers, keeping caller headers", async () => {
+  const { baseUrl, received, headers } = await serve({
+    embeddings: { data: [{ index: 0, embedding: [7, 11] }] },
+    ...batchResponses,
+    "files/output-0/content": {
+      custom_id: "0",
+      response: { status_code: 200, body: { data: [{ embedding: [1, 2] }] } },
+    },
+  });
+  const { provider, runtime } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage/voyage-4-lite",
+    fallback: "none",
+    // The SDK owns the model header; a caller value must not override it.
+    remote: {
+      baseUrl,
+      apiKey: "voyage-loopback-key",
+      headers: { "x-voyage-model": "other", "x-tenant": "beta" },
+    },
+  });
+  assert(provider && runtime?.batchEmbed, "expected Voyage provider with batch support");
+  await provider.embed("hello");
+  await runtime.batchEmbed({
+    chunks: [{ text: "hello" }],
+    agentId: "main",
+    wait: true,
+    pollIntervalMs: 1,
+    timeoutMs: 60_000,
+    concurrency: 1,
+  } as never);
+
+  expect(received[0]?.[1]).toMatchObject({ model: "voyage-4-lite" });
+  expect(received.length).toBeGreaterThan(1);
+  for (const [index, sent] of headers.entries()) {
+    expect(sent["x-voyage-model"]).toBe("voyage-4-lite");
+    expect(sent["x-voyage-wrapper"]).toMatch(/^openclaw\/\S+$/u);
+    expect(sent["x-tenant"]).toBe("beta");
+    // Embeddings go through the SDK; the Batch API has no SDK support and uses plain REST.
+    const userAgent = sent["user-agent"] ?? "";
+    if (index === 0) {
+      expect(userAgent).toMatch(/^voyageai-typescript\/\d/u);
+    } else {
+      expect(userAgent).not.toMatch(/^voyageai/u);
+    }
+  }
+});
+
+it("lets the SDK choose the Atlas host for al- keys on the wire", async () => {
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL) =>
+    Response.json({ data: [{ index: 0, embedding: [7, 11] }], usage: { total_tokens: 3 } }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage-4-large",
+    fallback: "none",
+    remote: { apiKey: "al-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  const onUsage = vi.fn();
+  await expect(provider.embed("hello", { onUsage })).resolves.toEqual([7, 11]);
+  const [requested] = fetchMock.mock.calls[0] ?? [];
+  assert(requested, "expected a fetch call");
+  expect(requestUrl(requested)).toBe("https://ai.mongodb.com/v1/embeddings");
+  expect(onUsage).toHaveBeenCalledWith({ promptTokens: 3, totalTokens: 3 });
+});
+
+it("reports Voyage API errors with status and detail", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json(
+        { detail: "Model nope is not supported." },
+        { status: 400, headers: { "x-request-id": "req-1" } },
+      ),
+    ),
+  );
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "nope",
+    fallback: "none",
+    remote: { apiKey: "pa-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  await expect(provider.embed("hello")).rejects.toMatchObject({
+    status: 400,
+    message: expect.stringContaining(
+      "voyage embeddings failed (model: nope, batch size: 1) (400): Model nope is not supported.",
+    ),
+  });
+});
+
+it("keeps the status of an oversized JSON error body", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json(
+        { detail: "x".repeat(32 * 1024) },
+        { status: 429, headers: { "retry-after": "2" } },
+      ),
+    ),
+  );
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage-4-large",
+    fallback: "none",
+    remote: { apiKey: "pa-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  await expect(provider.embed("hello")).rejects.toMatchObject({ status: 429 });
+});
+
+it("keeps the transport error cause in the message the retry policy reads", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }),
+      });
+    }),
+  );
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage-4-large",
+    fallback: "none",
+    remote: { apiKey: "pa-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  await expect(provider.embed("hello")).rejects.toThrow(
+    /fetch failed \| other side closed \| UND_ERR_SOCKET/u,
+  );
+});
+
+it("refuses local Voyage models", async () => {
+  await expect(
+    voyageMemoryEmbeddingProviderAdapter.create({
+      config: {},
+      provider: "voyage",
+      model: "voyage-4-nano",
+      fallback: "none",
+      remote: { apiKey: "pa-fixture-key" },
+    }),
+  ).rejects.toThrow("voyage-4-nano is a local model and is not served by the Voyage API");
 });
 
 it.each(["output", "error"] as const)("preserves real batch %s requests", async (kind) => {

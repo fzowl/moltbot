@@ -35,6 +35,8 @@ minimumReleaseAgeExclude:
   - "@openclaw/fs-safe-win32-arm64-msvc@0.27.1"
   - "@openclaw/fs-safe-win32-x64-msvc@0.27.1"
   - "@openclaw/fs-safe@0.27.1"
+  # Voyage AI 0.6.1 adds the X-Voyage-Model and X-Voyage-Wrapper headers; remove after 2026-12-13T21:13:24.345Z.
+  - "voyageai@0.6.1"
 
 # Isolated installs let pnpm reuse whole-package APFS clones instead of relinking every file.
 nodeLinker: isolated
