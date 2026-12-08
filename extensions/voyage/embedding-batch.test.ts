@@ -306,6 +306,28 @@ it("reports Voyage API errors with status and detail", async () => {
   });
 });
 
+it("keeps the transport error cause in the message the retry policy reads", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      throw new TypeError("fetch failed", {
+        cause: Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" }),
+      });
+    }),
+  );
+  const { provider } = await voyageMemoryEmbeddingProviderAdapter.create({
+    config: {},
+    provider: "voyage",
+    model: "voyage-4-large",
+    fallback: "none",
+    remote: { apiKey: "pa-fixture-key" },
+  });
+  assert(provider, "expected Voyage provider");
+  await expect(provider.embed("hello")).rejects.toThrow(
+    /fetch failed \| other side closed \| UND_ERR_SOCKET/u,
+  );
+});
+
 it("refuses local Voyage models", async () => {
   await expect(
     voyageMemoryEmbeddingProviderAdapter.create({

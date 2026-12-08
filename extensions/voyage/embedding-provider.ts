@@ -1,3 +1,4 @@
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import {
   extractEmbeddingUsage,
   withRemoteHttpResponse,
@@ -5,7 +6,10 @@ import {
   type RemoteEmbeddingClient,
 } from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
 import { createProviderHttpError } from "openclaw/plugin-sdk/provider-http";
-import { readResponseWithLimit } from "openclaw/plugin-sdk/response-limit-runtime";
+import {
+  readResponseTextPrefix,
+  readResponseWithLimit,
+} from "openclaw/plugin-sdk/response-limit-runtime";
 import type { VoyageAIClient } from "voyageai";
 
 type CallOptions = NonNullable<Parameters<MemoryEmbeddingProvider["embed"]>[1]>;
@@ -13,31 +17,47 @@ type CallOptions = NonNullable<Parameters<MemoryEmbeddingProvider["embed"]>[1]>;
 const ERROR_BODY_MAX_BYTES = 8 * 1024;
 const RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
 // OpenClaw's memory retry loop and the caller's abort signal own retries and deadlines; the SDK
-// only needs a finite ceiling and must not retry on its own.
+// only needs a finite ceiling and must not retry on its own. The SDK clears its timer only when
+// fetch settles, so an aborted request keeps the timer (and a short-lived CLI) alive until then.
 const REQUEST_TIMEOUT_SECONDS = 600;
 
 /** Send the SDK's HTTP requests through OpenClaw's SSRF-guarded, proxy-aware remote fetch. */
 export function createGuardedVoyageFetch(client: RemoteEmbeddingClient): typeof fetch {
-  return async (input, init) =>
-    await withRemoteHttpResponse({
-      url: input instanceof Request ? input.url : String(input),
-      init,
-      signal: init?.signal ?? undefined,
-      ssrfPolicy: client.ssrfPolicy,
-      fetchImpl: client.fetchImpl,
-      resolveRequestHeaders: client.resolveRequestHeaders,
-      onResponse: async (res) => {
-        const bytes = await readResponseWithLimit(res, RESPONSE_MAX_BYTES, {
-          onOverflow: ({ maxBytes }) =>
-            new Error(`voyage embeddings response exceeds ${maxBytes} bytes`),
-        });
-        return new Response(new Uint8Array(bytes), {
-          status: res.status,
-          statusText: res.statusText,
-          headers: res.headers,
-        });
-      },
-    });
+  return async (input, init) => {
+    try {
+      return await withRemoteHttpResponse({
+        url: input instanceof Request ? input.url : String(input),
+        init,
+        signal: init?.signal ?? undefined,
+        ssrfPolicy: client.ssrfPolicy,
+        fetchImpl: client.fetchImpl,
+        resolveRequestHeaders: client.resolveRequestHeaders,
+        onResponse: async (res) => {
+          // Error bodies only feed the message, so they get the small provider-error cap.
+          const body = res.ok
+            ? new Uint8Array(
+                await readResponseWithLimit(res, RESPONSE_MAX_BYTES, {
+                  onOverflow: ({ maxBytes }) =>
+                    new Error(`voyage embeddings response exceeds ${maxBytes} bytes`),
+                }),
+              )
+            : (await readResponseTextPrefix(res, ERROR_BODY_MAX_BYTES)).text;
+          return new Response(body, {
+            status: res.status,
+            statusText: res.statusText,
+            headers: res.headers,
+          });
+        },
+      });
+    } catch (error) {
+      if (init?.signal?.aborted) {
+        throw error;
+      }
+      // The SDK keeps only a rejected fetch's message. Fold the cause chain into it so the memory
+      // retry and batch-split policy still see `fetch failed | other side closed | UND_ERR_SOCKET`.
+      throw Object.assign(new Error(formatErrorMessage(error)), { cause: error });
+    }
+  };
 }
 
 function invalidResponse(label: string, condition: string): Error {
@@ -58,8 +78,8 @@ function readVectors(
   }
   const vectors: number[][] = [];
   for (const [position, entry] of data.entries()) {
-    const index = entry.index ?? position;
-    if (!Array.isArray(entry.embedding) || entry.embedding.length === 0) {
+    const index = entry?.index ?? position;
+    if (!Array.isArray(entry?.embedding) || entry.embedding.length === 0) {
       throw invalidResponse(label, `missing embedding array at position ${position}`);
     }
     if (!entry.embedding.every((value) => Number.isFinite(value))) {
@@ -74,26 +94,39 @@ function readVectors(
 }
 
 /** Turn an SDK HTTP error into the provider error the memory retry policy understands. */
-async function toProviderError(error: unknown, label: string, signal?: AbortSignal) {
+async function toProviderError(
+  error: unknown,
+  label: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+) {
+  if (signal?.aborted) {
+    return signal.reason ?? error;
+  }
   const failure = error as {
     statusCode?: unknown;
     body?: unknown;
     rawResponse?: { headers?: Headers };
   } | null;
-  if (signal?.aborted || typeof failure?.statusCode !== "number") {
+  if (typeof failure?.statusCode !== "number") {
     return error;
+  }
+  if (failure.statusCode < 400) {
+    return invalidResponse(label, "malformed JSON response");
   }
   const body = typeof failure.body === "string" ? failure.body : JSON.stringify(failure.body ?? {});
   return await createProviderHttpError(
     new Response(body, { status: failure.statusCode, headers: failure.rawResponse?.headers }),
     label,
-    { signal, maxBodyBytes: ERROR_BODY_MAX_BYTES },
+    { requestHeaders: headers, signal, maxBodyBytes: ERROR_BODY_MAX_BYTES },
   );
 }
 
 /** Embedding provider that sends every request through the official Voyage SDK client. */
 export function createVoyageEmbeddingProvider(params: {
   sdk: VoyageAIClient;
+  /** Request headers, so provider error text can redact echoed credentials. */
+  headers: Record<string, string>;
   model: string;
   outputDimension?: number;
   maxInputTokens?: number;
@@ -121,7 +154,7 @@ export function createVoyageEmbeddingProvider(params: {
         },
       );
     } catch (error) {
-      throw await toProviderError(error, label, options?.signal);
+      throw await toProviderError(error, label, params.headers, options?.signal);
     }
     const vectors = readVectors(response.data, input.length, label);
     options?.onUsage?.(

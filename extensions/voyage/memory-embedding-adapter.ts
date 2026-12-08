@@ -133,6 +133,7 @@ export const voyageMemoryEmbeddingProviderAdapter: MemoryEmbeddingProviderAdapte
     };
     const provider = createVoyageEmbeddingProvider({
       sdk,
+      headers: client.headers,
       model: client.model,
       outputDimension,
       maxInputTokens: VOYAGE_MAX_INPUT_TOKENS[client.model],
